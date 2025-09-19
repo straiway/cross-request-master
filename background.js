@@ -3,6 +3,90 @@
 // 域名白名单管理
 let allowedDomains = new Set(['*']); // 默认允许所有域名，后续可以限制
 
+// 添加declarativeNetRequest规则以拦截并处理OPTIONS预检请求
+function setupRequestRules() {
+  const rules = [
+    {
+      id: 1,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        responseHeaders: [
+          { header: 'Access-Control-Allow-Origin', value: '*', operation: 'set' },
+          { header: 'Access-Control-Allow-Methods', value: 'GET,POST,PUT,DELETE,OPTIONS', operation: 'set' },
+          { header: 'Access-Control-Allow-Headers', value: '*', operation: 'set' },
+          { header: 'Access-Control-Max-Age', value: '86400', operation: 'set' },
+        ]
+      },
+      condition: {
+        urlFilter: '*',
+        resourceTypes: ['xmlhttprequest'],
+        requestMethods: ['options']
+      }
+    },
+    {
+      id: 2,
+      priority: 2,
+      action: {
+        type: 'allow'
+      },
+      condition: {
+        urlFilter: '*',
+        resourceTypes: ['xmlhttprequest'],
+        requestMethods: ['get', 'post', 'put', 'delete', 'patch', 'head']
+      }
+    }
+  ];
+
+  chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: rules.map(rule => rule.id),
+    addRules: rules
+  }, () => {
+    if (chrome.runtime.lastError) {
+      console.error('Failed to update declarative rules:', chrome.runtime.lastError);
+    } else {
+      console.log('Successfully set up request rules to bypass OPTIONS preflight');
+    }
+  });
+}
+
+// 移除declarativeNetRequest规则
+function removeRequestRules() {
+  const ruleIds = [1, 2];
+  
+  chrome.declarativeNetRequest.updateDynamicRules({
+    removeRuleIds: ruleIds,
+    addRules: []
+  }, () => {
+    if (chrome.runtime.lastError) {
+      console.error('Failed to remove declarative rules:', chrome.runtime.lastError);
+    } else {
+      console.log('Successfully removed request rules');
+    }
+  });
+}
+
+// 根据设置状态更新请求规则
+function updateRequestRulesBasedOnSettings() {
+  chrome.storage.local.get(['preflightHandlingDisabled'], (result) => {
+    if (chrome.runtime.lastError) {
+      console.error('Failed to get preflight handling setting:', chrome.runtime.lastError);
+      // 默认启用规则
+      setupRequestRules();
+      return;
+    }
+    
+    const isDisabled = result.preflightHandlingDisabled || false;
+    if (isDisabled) {
+      // 如果禁用，则移除规则
+      removeRequestRules();
+    } else {
+      // 如果启用，则设置规则
+      setupRequestRules();
+    }
+  });
+}
+
 // 初始化白名单 - 强制使用允许所有域名
 chrome.storage.local.get(['allowedDomains'], (result) => {
   // 忽略存储的值，始终使用 ['*']
@@ -450,6 +534,70 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     return true; // 表示异步响应
   }
   
+  // 处理 OPTIONS 请求处理设置
+  if (request.action === 'setPreflightHandlingDisabled') {
+    console.log('[Background] 设置 OPTIONS 请求处理状态:', request.disabled);
+    
+    // 使用 setTimeout 确保异步操作
+    setTimeout(() => {
+      chrome.storage.local.set({ preflightHandlingDisabled: request.disabled }, () => {
+        if (chrome.runtime.lastError) {
+          console.error('[Background] 保存 OPTIONS 请求处理设置失败:', chrome.runtime.lastError);
+          try {
+            sendResponse({ success: false, error: chrome.runtime.lastError.message });
+          } catch (e) {
+            console.warn('[Background] 发送错误响应失败:', e);
+          }
+          return;
+        }
+        
+        console.log('[Background] OPTIONS 请求处理设置保存成功');
+        // 根据新设置更新请求规则
+        updateRequestRulesBasedOnSettings();
+        
+        try {
+          sendResponse({ success: true });
+        } catch (e) {
+          console.warn('[Background] 发送成功响应失败:', e);
+        }
+      });
+    }, 0);
+    
+    return true; // 表示异步响应
+  }
+  
+  if (request.action === 'getPreflightHandlingDisabled') {
+    console.log('[Background] 获取 OPTIONS 请求处理状态');
+    
+    // 使用 setTimeout 确保异步操作
+    setTimeout(() => {
+      chrome.storage.local.get(['preflightHandlingDisabled'], (result) => {
+        if (chrome.runtime.lastError) {
+          console.error('[Background] 获取 OPTIONS 请求处理设置失败:', chrome.runtime.lastError);
+          try {
+            sendResponse({ success: false, error: chrome.runtime.lastError.message });
+          } catch (e) {
+            console.warn('[Background] 发送错误响应失败:', e);
+          }
+          return;
+        }
+        
+        const disabled = result.preflightHandlingDisabled || false;
+        console.log('[Background] 当前 OPTIONS 请求处理状态:', {
+          preflightHandlingDisabled: result.preflightHandlingDisabled,
+          disabled: disabled,
+          isDisabled: disabled === true
+        });
+        try {
+          sendResponse({ disabled: disabled });
+        } catch (e) {
+          console.warn('[Background] 发送 OPTIONS 请求处理状态响应失败:', e);
+        }
+      });
+    }, 0);
+    
+    return true; // 表示异步响应
+  }
   return false;
 });
 
@@ -477,6 +625,9 @@ chrome.runtime.onInstalled.addListener((details) => {
       }
     });
   }
+  
+  // 设置请求规则
+  setupRequestRules();
 });
 
 // Service Worker 保活（Manifest V3 需要）
@@ -502,5 +653,8 @@ chrome.runtime.onMessage.addListener(() => {
   // 每次收到消息都重新保活
   keepAlive();
 });
+
+// 初始化请求规则
+setupRequestRules();
 
 console.log('[Background] Service Worker 已启动');
